@@ -1,275 +1,97 @@
 # NeuroSense Backend
 
-FastAPI backend for the NeuroSense screening platform. It exposes five ML models behind HTTP: sentence-level dysgraphia detection, Q-CHAT-10 toddler autism screening, stereotypical-movement analysis (ST-GCN), facial expression recognition (FERAC), and audio-visual ASD behavior detection (AV-ASD).
+> One API, five screening models: handwriting, questionnaire, movement, facial expression and audio-visual behaviour, served to a Flutter app.
 
-All models can run from a **single unified server** (`main.py`) or as **standalone services** (one process per model) when native runtime collisions or memory pressure make a single process unreliable.
+![Python](https://img.shields.io/badge/python-3.10-blue) ![FastAPI](https://img.shields.io/badge/FastAPI-009688) ![License](https://img.shields.io/badge/license-MIT-green)
 
-Interactive API docs are available at `/docs` on whichever server you start.
+📖 **Full API reference:** [docs/API.md](docs/API.md) · Interactive docs at `/docs` on any running server
 
 ---
+
+## Problem
+
+Early autism and dysgraphia screening depends on specialists who are scarce and expensive, so many children are assessed late. Each signal a clinician looks at (handwriting, a parent questionnaire, repetitive movements, facial affect, behaviour on video) needs a different kind of model, and those models don't usually run side by side in one product.
+
+NeuroSense puts all five behind one HTTP API so a mobile app can run a full screening session from a phone.
+
+> ⚠️ Research and screening tool. Not a substitute for professional diagnosis.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    App[Flutter app] -->|HTTPS| API[FastAPI · main.py]
+    API --> G["/graphomotor<br/>MobileNetV2 CNN"]
+    API --> Q["/qchat<br/>XGBoost + RF"]
+    API --> M["/asd-motion<br/>MediaPipe → ST-GCN"]
+    API --> F["/ferac<br/>ConvNeXt-Small"]
+    API --> A["/avasd<br/>CLIP + Whisper + E5 ensemble"]
+    A --> J[(Async job store)]
+```
+
+**Design decisions**
+
+| Decision | Why |
+|---|---|
+| Unified server *and* one standalone server per model | TensorFlow, PyTorch and MediaPipe in one process cause native runtime collisions on some hosts; standalone mode isolates them. |
+| Blocking inference runs in the thread pool | One slow video request doesn't stall the other endpoints. |
+| Async job API for AV-ASD (`/analyze/start` + polling) | Inference can take minutes on CPU, longer than mobile HTTP timeouts. |
+| GPU lock on AV-ASD, `--workers 1` | Fits ~6 GB VRAM; CUDA contexts don't share well across workers. |
+| Lazy-load AV-ASD | Heaviest stack (3 foundation models + 12 checkpoints); keeps startup fast. |
+| Self-healing supervisor (`run_server.py`) | Restarts uvicorn after native crashes on Windows hosts. |
 
 ## Models
 
-| Prefix | Model | Input | Output |
-|--------|-------|-------|--------|
-| `/graphomotor` | Keras CNN (MobileNetV2-based) | Handwriting image (JPEG/PNG) | Dysgraphia likelihood + confidence |
-| `/qchat` | XGBoost + Random Forest ensemble | Q-CHAT-10 answers + demographics | ASD traits risk classification |
-| `/asd-motion` | ST-GCN on MediaPipe skeletons | Child activity video(s) or `.npz` skeleton | Per-activity and session-level ASD movement report |
-| `/ferac` | ConvNeXt-Small + MediaPipe face pipeline | Webcam/camera frame (JPEG/PNG) | Emotion label (`anger`, `fear`, `joy`, `neutral`) |
-| `/avasd` | CLIP + Whisper + E5 + v19/v18 ensemble | ~30 s video clip | Per-label behavior probabilities and binary predictions |
+| Endpoint | Model | Input | Output |
+|---|---|---|---|
+| `/graphomotor` | MobileNetV2-based CNN + test-time augmentation | Handwriting image | Dysgraphia likelihood + confidence |
+| `/qchat` | XGBoost + Random Forest ensemble | Q-CHAT-10 answers + demographics | ASD-traits risk level |
+| `/asd-motion` | ST-GCN on MediaPipe skeletons | Activity video (11 activities) | Per-activity and session report |
+| `/ferac` | ConvNeXt-Small + MediaPipe face pipeline | Camera frame | Emotion label, temporally smoothed per session |
+| `/avasd` | CLIP + Whisper + E5, v19/v18 cross-ensemble | ~30 s clip | 10 behaviour probabilities (test F1 ≈ 0.524) |
 
-**Clinical note:** These are research/screening tools. They are not a substitute for professional diagnosis.
+## Key features
 
----
+- Five models across vision, audio, language and tabular data behind one REST API
+- Session-based facial expression endpoint with temporal smoothing for live camera feeds
+- Full-session movement report across 11 activities
+- Interactive Swagger docs at `/docs`
+- CPU fallback when no GPU is present
 
-## Quick start
-
-### 1. Prerequisites
-
-- **Python 3.10+** (3.10 recommended; the project is developed and tested on Windows)
-- **ffmpeg** on `PATH` (required for AV-ASD video/audio extraction). Set `FFMPEG_PATH` if it is not on `PATH`.
-- Enough disk/RAM for model weights (several GB when all models are loaded; AV-ASD also downloads Hugging Face weights on first use)
-
-### 2. Create a virtual environment
+## Setup
 
 ```bash
-python -m venv .venv
-
-# Windows
-.venv\Scripts\activate
-
-# Linux / macOS
-source .venv/bin/activate
+git clone https://github.com/Matthew-Mokhles/neurosense_backend
+cd neurosense_backend
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt -r requirements_ferac.txt
 ```
 
-### 3. Install dependencies
-
-```bash
-pip install -r requirements.txt
-pip install -r requirements_ferac.txt
-```
-
-The unified server additionally needs packages used by individual routers but not listed in those files. Install them if imports fail:
-
-```bash
-pip install tensorflow torch torchvision timm transformers openai-whisper python-multipart imageio-ffmpeg
-```
-
-### 4. Place model artifacts
-
-Large weights are gitignored. Ensure these paths exist relative to the repo root:
-
-| Path | Used by |
-|------|---------|
-| `sentence_dysgraphia_model_final.h5` | Graphomotor |
-| `xgboost_random_forest_model.pkl` | Q-CHAT |
-| `checkpoints/best_model.pth` | ASD motion (ST-GCN) |
-| `saved_models_v2/convnext_small_best.pth` | FERAC |
-| `checkpoints/v19/seed_{42,123,777}/` | AV-ASD (v19 family) |
-| `checkpoints/v18_trainval/seed_{42,123,777}/` | AV-ASD (v18 family) |
-
-MediaPipe face/pose models and Hugging Face weights (CLIP, Whisper, E5) are downloaded automatically on first use.
-
-### 5. Run the unified API
+Model weights are gitignored; the expected paths are listed in [docs/API.md](docs/API.md#4-place-model-artifacts). Requires `ffmpeg` on PATH.
 
 ```bash
 uvicorn main:app --host 0.0.0.0 --port 8000 --workers 1
+# → http://localhost:8000/docs
 ```
 
-Or use the self-healing supervisor (recommended on Windows hosts with intermittent native crashes):
+## Example
 
 ```bash
-python run_server.py
+curl -X POST http://localhost:8000/avasd/analyze/start -F "file=@clip.mp4"
+# {"job_id": "..."}
+curl http://localhost:8000/avasd/analyze/status/<job_id>
 ```
 
-`run_server.py` starts uvicorn as a child process and restarts it after unexpected exits. Use **one worker** when models share a GPU; CUDA contexts do not share well across worker processes.
+## Roadmap
 
-- Root: `http://localhost:8000/`
-- Swagger UI: `http://localhost:8000/docs`
-- Health: `http://localhost:8000/health`
+- [ ] Docker image with weights pulled at build time
+- [ ] Restrict CORS for production
+- [ ] Unit tests for each router + CI
 
-At startup, graphomotor, Q-CHAT, ASD motion, and FERAC are **preloaded**. AV-ASD loads **lazily** on the first `/avasd` request (it is the heaviest stack: CLIP, Whisper, E5, and twelve classifier checkpoints).
+## Author
 
----
-
-## Standalone servers
-
-Running every framework (TensorFlow, PyTorch, MediaPipe, scikit-learn/XGBoost) in one process can cause native runtime collisions on some hosts. Each model also has a dedicated entry point:
-
-| App | Port | Command |
-|-----|------|---------|
-| Graphomotor | 8001 | `uvicorn app_graphomotor:app --host 0.0.0.0 --port 8001` |
-| Q-CHAT | 8002 | `uvicorn app_qchat:app --host 0.0.0.0 --port 8002` |
-| ASD motion | 8003 | `uvicorn app_asd_motion:app --host 0.0.0.0 --port 8003` |
-| FERAC | 8004 | `uvicorn app_ferac:app --host 0.0.0.0 --port 8004` |
-| AV-ASD | 8005 | `uvicorn app_avasd:app --host 0.0.0.0 --port 8005` |
-
-Standalone apps preload their own model at startup. Route prefixes are unchanged (`/graphomotor`, `/qchat`, etc.).
-
----
-
-## API reference
-
-### Meta (unified server only)
-
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/` | Service status and model index |
-| `GET` | `/health` | Liveness check (200 after startup preload completes) |
-
-### Graphomotor — `/graphomotor`
-
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/graphomotor/` | Health; reports whether the Keras model is loaded |
-| `POST` | `/graphomotor/predict` | `multipart/form-data`, field `file` — handwriting image |
-
-Response fields: `label`, `confidence`, `dysgraphia_score`, `low_potential_score`. Uses test-time augmentation (small rotations) before averaging predictions.
-
-### Q-CHAT — `/qchat`
-
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/qchat/questions` | Full Q-CHAT-10 questionnaire, scoring notes, and option lists |
-| `POST` | `/qchat/classify` | JSON body with `A1`–`A10` (letters `A`–`E`), `age_months`, `gender`, `jaundice`, `family_asd` |
-
-Scoring follows official Q-CHAT-10 rules: items 1–9 score 1 for C/D/E; item 10 scores 1 for A/B/C. The backend maps letters to binary features before running the ensemble.
-
-Response fields: `classification`, `label`, `confidence`, `risk_level`, `probabilities`.
-
-### ASD motion — `/asd-motion`
-
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/asd-motion/health` | Health check |
-| `GET` | `/asd-motion/activities` | List of 11 supported activities |
-| `POST` | `/asd-motion/predict/video` | Video + `activity` form field; optional `child_name`, `child_age` |
-| `POST` | `/asd-motion/predict/skeleton` | Precomputed `.npz` skeleton + `activity` |
-| `POST` | `/asd-motion/predict/session` | Multiple videos + JSON `activities` list for a full session report |
-
-Supported activities: `arm_swing`, `body_swing`, `chest_expansion`, `squat`, `drumming`, `maracas_forward`, `maracas_shaking`, `sing_and_clap`, `frog_pose`, `tree_pose`, `twist_pose`.
-
-Video uploads are written to a temp file, skeletons are extracted with MediaPipe, then the ST-GCN model produces a JSON report.
-
-### FERAC — `/ferac`
-
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/ferac/health` | Health check |
-| `POST` | `/ferac/predict` | Single frame, **no** temporal smoothing (good for quick tests) |
-| `POST` | `/ferac/session/start` | Start a session; returns `session_id` |
-| `POST` | `/ferac/session/{session_id}/predict` | Frame with per-session temporal smoothing (preferred for live apps) |
-| `POST` | `/ferac/session/{session_id}/end` | End session and free smoothing state |
-
-Upload field name: `frame` (`multipart/form-data`). Sessions expire after 30 minutes of inactivity.
-
-### AV-ASD — `/avasd`
-
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/avasd/health` | Health; reports whether ensemble weights are loaded and CUDA availability |
-| `GET` | `/avasd/labels` | Ten behavior labels and locked decision thresholds |
-| `POST` | `/avasd/analyze` | Synchronous analysis (blocks until inference finishes) |
-| `POST` | `/avasd/analyze/start` | Upload video; returns `job_id` immediately |
-| `GET` | `/avasd/analyze/status/{job_id}` | Poll async job (`pending` / `done` / `error`) |
-
-Accepted video extensions: `.mp4`, `.mov`, `.avi`, `.mkv`, `.webm` (max 500 MB). Clips are normalized to ~30 seconds (training assumption). Mobile clients should prefer `/analyze/start` + status polling because inference can take minutes on CPU.
-
-The locked recipe (test F1 ≈ 0.524) cross-ensembles v19 and v18 checkpoints with `w_v19=0.4` and fixed per-label thresholds from `avasd_best_result.json`.
-
-Override checkpoint root with the `AVASD_PROJECT_ROOT` environment variable if weights live outside the repo.
-
----
-
-## Example requests
-
-**Graphomotor**
-
-```bash
-curl -X POST "http://localhost:8000/graphomotor/predict" \
-  -F "file=@handwriting.jpg"
-```
-
-**Q-CHAT**
-
-```bash
-curl -X POST "http://localhost:8000/qchat/classify" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "A1":"A","A2":"B","A3":"C","A4":"C","A5":"C",
-    "A6":"C","A7":"B","A8":"C","A9":"C","A10":"D",
-    "age_months": 36,
-    "gender": "male",
-    "jaundice": "no",
-    "family_asd": "no"
-  }'
-```
-
-**ASD motion**
-
-```bash
-curl -X POST "http://localhost:8000/asd-motion/predict/video" \
-  -F "video=@clip.mp4" \
-  -F "activity=arm_swing"
-```
-
-**FERAC (session flow)**
-
-```bash
-curl -X POST "http://localhost:8000/ferac/session/start"
-# → {"session_id":"..."}
-
-curl -X POST "http://localhost:8000/ferac/session/<session_id>/predict" \
-  -F "frame=@frame.jpg"
-```
-
-**AV-ASD (async)**
-
-```bash
-curl -X POST "http://localhost:8000/avasd/analyze/start" -F "file=@clip.mp4"
-# → {"job_id":"..."}
-
-curl "http://localhost:8000/avasd/analyze/status/<job_id>"
-```
-
----
-
-## Project layout
-
-```
-main.py                  # Unified FastAPI app (all routers)
-run_server.py            # Uvicorn supervisor with auto-restart
-graphomotorapi.py        # Sentence dysgraphia router
-qchat_api.py             # Q-CHAT-10 router
-stereotypical_api.py     # ASD motion router
-feracapi.py              # FERAC router
-avasdapi.py              # AV-ASD router
-app_*.py                 # Standalone per-model servers
-inference.py             # ST-GCN inference engine + CLI
-skeleton_extractor.py    # MediaPipe pose → skeleton
-avasd_inference.py       # AV-ASD feature extraction + ensemble
-ferac_*.py               # FERAC detection, alignment, inference, smoothing
-xgboost_random_forest_model.py  # Q-CHAT training/inference class
-requirements.txt         # Core Python dependencies
-requirements_ferac.txt   # FERAC / vision extras
-```
-
----
-
-## Operational notes
-
-**Blocking work off the event loop:** TensorFlow, PyTorch, OpenCV, and MediaPipe inference run in Starlette's thread pool so one slow request does not block other endpoints.
-
-**CORS:** All apps allow all origins (`*`) for mobile client development. Tighten this in production.
-
-**GPU vs CPU:** The codebase runs on CPU when no GPU is available. AV-ASD serializes GPU inference with a lock so only one video is processed at a time (designed for ~6 GB VRAM). Use `--workers 1` with CUDA.
-
-**Windows:** `main.py` sets several environment variables (`KMP_DUPLICATE_LIB_OK`, OpenCV/OpenCL/ANGLE overrides, UTF-8 stdout) to reduce DLL and encoding issues when multiple numeric libraries share one process.
-
-**Retraining Q-CHAT:** See `xgboost_random_forest_model.py` and `Readme.txt` for training metrics and feature engineering details. The served model expects the features listed in `/qchat/questions`.
-
----
+**Matthew Mokhles** · [LinkedIn](https://www.linkedin.com/in/matthew-mokhles-b31779269/) · matthewmokhles@gmail.com
 
 ## License
 
-Not specified in this repository. Add a license file before public distribution.
+[MIT](LICENSE)
